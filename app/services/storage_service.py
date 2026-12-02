@@ -1,9 +1,11 @@
 import shutil
+import shutil
 import uuid
 import os
 from pathlib import Path
 
 from app.core.config import settings
+from app.providers.errors import InsufficientStorage
 
 
 class StoragePathError(ValueError):
@@ -27,6 +29,14 @@ class LocalTemporaryStorage:
         destination = job_directory / f'{uuid.uuid4().hex}{extension}'
         self._ensure_inside_root(destination)
         return destination
+
+    def ensure_available_space(self, required_bytes: int | None) -> None:
+        try:
+            available_bytes = shutil.disk_usage(self.root).free
+        except OSError as exc:
+            raise InsufficientStorage('Temporary storage is unavailable.') from exc
+        if required_bytes is not None and available_bytes < required_bytes:
+            raise InsufficientStorage('There is not enough temporary storage for this download.')
 
     def relative_path(self, path: Path) -> str:
         return self._ensure_inside_root(path).relative_to(self.root).as_posix()

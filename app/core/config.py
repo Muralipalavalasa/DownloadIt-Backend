@@ -3,6 +3,8 @@ from pathlib import Path
 from pydantic import Field, SecretStr
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
+DEFAULT_DOWNLOAD_MAX_BYTES = 1024 * 1024 * 1024
+
 
 class Settings(BaseSettings):
     app_env: str = 'development'
@@ -18,8 +20,15 @@ class Settings(BaseSettings):
     access_token_expire_minutes: int = Field(default=30, gt=0, le=1440)
     download_allowed_hosts: str = ''
     download_file_expiration_minutes: int = Field(default=30, gt=0, le=10080)
-    download_max_bytes: int = Field(default=52428800, gt=0)
+    download_max_bytes: int = Field(default=DEFAULT_DOWNLOAD_MAX_BYTES, gt=0)
+    download_read_timeout_seconds: int = Field(default=120, gt=0, le=600)
+    download_validation_timeout_seconds: int = Field(default=60, gt=0, le=300)
+    download_job_timeout_seconds: int = Field(default=3600, ge=60, le=86400)
+    download_max_concurrent_jobs: int = Field(default=3, ge=1, le=16)
+    download_max_active_jobs_per_user: int = Field(default=3, ge=1, le=50)
+    download_recover_jobs_on_startup: bool = True
     ytdlp_enabled: bool = False
+    ytdlp_twitter_enabled: bool = Field(default=False, validation_alias='YTDLP_TWITTER_ENABLED')
     download_storage_dir: Path = Path(__file__).resolve().parents[2] / 'storage' / 'tmp'
 
     @property

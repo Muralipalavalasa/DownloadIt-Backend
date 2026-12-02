@@ -5,6 +5,7 @@ import pytest
 from yt_dlp.utils import DownloadError
 
 from app.core.config import settings
+from app.core.config import DEFAULT_DOWNLOAD_MAX_BYTES
 from app.main import app
 from app.providers.base import Platform
 from app.providers.errors import FFmpegUnavailable, MediaNotDownloadable, ProviderUnavailable, RequestedQualityUnavailable, UnsupportedPlatform
@@ -346,6 +347,29 @@ def test_analyze_extracts_real_metadata_without_downloading(monkeypatch) -> None
     assert analysis_call.options['proxy'] == ''
 
 
+def test_ytdlp_accepts_format_sizes_above_50_mib(monkeypatch) -> None:
+    ytdlp = provider(monkeypatch)
+    size = 50 * 1024 * 1024 + 1
+    FakeYoutubeDL.info = {
+        **VIDEO_INFO,
+        'formats': [
+            {
+                'format_id': 'large-muxed',
+                'ext': 'mp4',
+                'height': 720,
+                'vcodec': 'avc1',
+                'acodec': 'mp4a',
+                'filesize': size,
+            },
+        ],
+    }
+
+    metadata = ytdlp.analyze(YOUTUBE_URL)
+
+    assert settings.download_max_bytes == DEFAULT_DOWNLOAD_MAX_BYTES
+    assert metadata.available_formats[0].filesize == size
+
+
 def test_quality_selector_is_server_owned_and_format_specific(monkeypatch) -> None:
     ytdlp = provider(monkeypatch)
     metadata = ytdlp.analyze(YOUTUBE_URL)
@@ -456,3 +480,113 @@ def test_oversized_progress_cleans_partial_output(monkeypatch, tmp_path) -> None
     with pytest.raises(MediaNotDownloadable):
         ytdlp.download(YOUTUBE_URL, destination, selected)
     assert list(destination.parent.iterdir()) == []
+
+
+TWITTER_URL_STANDARD = 'https://x.com/spidyedit/status/2127707148998385920'
+TWITTER_URL_WWW = 'https://www.x.com/spidyedit/status/2127707148998385920'
+TWITTER_URL_LEGACY_TWITTER = 'https://twitter.com/spidyedit/status/2127707148998385920'
+TWITTER_URL_LEGACY_WWW = 'https://www.twitter.com/spidyedit/status/2127707148998385920'
+TWITTER_URL_MOBILE = 'https://mobile.twitter.com/spidyedit/status/2127707148998385920'
+
+
+def test_twitter_support_requires_explicit_enablement(monkeypatch) -> None:
+    monkeypatch.setattr(settings, 'ytdlp_enabled', True)
+    monkeypatch.setattr(settings, 'ytdlp_twitter_enabled', False)
+    ytdlp = YtDlpProvider()
+
+    assert ytdlp.can_handle(TWITTER_URL_STANDARD)
+    assert ytdlp.platform_for(TWITTER_URL_STANDARD) == Platform.UNKNOWN
+    assert Platform.TWITTER not in ytdlp.supported_platforms
+
+
+def test_twitter_platform_detection_with_all_domain_variations(monkeypatch) -> None:
+    monkeypatch.setattr(settings, 'ytdlp_enabled', True)
+    monkeypatch.setattr(settings, 'ytdlp_twitter_enabled', True)
+    ytdlp = YtDlpProvider()
+
+    for url in (TWITTER_URL_STANDARD, TWITTER_URL_WWW, TWITTER_URL_LEGACY_TWITTER,
+                TWITTER_URL_LEGACY_WWW, TWITTER_URL_MOBILE):
+        assert ytdlp.can_handle(url), f"Should handle {url}"
+        assert ytdlp.platform_for(url) == Platform.TWITTER, f"Should detect platform for {url}"
+
+
+def test_twitter_in_supported_platforms_when_enabled(monkeypatch) -> None:
+    monkeypatch.setattr(settings, 'ytdlp_enabled', True)
+    monkeypatch.setattr(settings, 'ytdlp_twitter_enabled', True)
+    ytdlp = YtDlpProvider()
+
+    assert Platform.TWITTER in ytdlp.supported_platforms
+
+
+def test_twitter_url_analysis_extracts_platform_metadata(client, monkeypatch) -> None:
+    monkeypatch.setattr(settings, 'ytdlp_enabled', True)
+    monkeypatch.setattr(settings, 'ytdlp_twitter_enabled', True)
+    monkeypatch.setattr(
+        ytdlp_module.socket,
+        'getaddrinfo',
+        lambda _host, port, **_kwargs: [(2, 1, 6, '', ('93.184.216.34', port))],
+    )
+    monkeypatch.setattr(
+        YtDlpProvider,
+        '_load_ytdlp',
+        staticmethod(lambda: (FakeYoutubeDL, DownloadError)),
+    )
+    FakeYoutubeDL.info = {
+        **VIDEO_INFO,
+        'webpage_url': TWITTER_URL_STANDARD,
+        'extractor_key': 'X',
+        'title': 'Test X/Twitter Video',
+        'uploader': 'Test User',
+    }
+    response = client.post('/api/media/analyze', json={'url': TWITTER_URL_STANDARD})
+
+    assert response.status_code == 200
+    payload = response.json()
+    assert payload['platform'] == 'x'
+    assert payload['title'] == 'Test X/Twitter Video'
+    assert payload['uploader'] == 'Test User'
+    assert payload['extractor'] == 'X'
+    assert payload['requires_authorization'] is True
+
+
+def test_twitter_url_validates_successfully(monkeypatch) -> None:
+    monkeypatch.setattr(settings, 'ytdlp_enabled', True)
+    monkeypatch.setattr(settings, 'ytdlp_twitter_enabled', True)
+    monkeypatch.setattr(
+        ytdlp_module.socket,
+        'getaddrinfo',
+        lambda _host, port, **_kwargs: [(2, 1, 6, '', ('93.184.216.34', port))],
+    )
+    ytdlp = YtDlpProvider()
+
+    for url in (TWITTER_URL_STANDARD, TWITTER_URL_WWW, TWITTER_URL_LEGACY_TWITTER,
+                TWITTER_URL_LEGACY_WWW, TWITTER_URL_MOBILE):
+        ytdlp.validate_url(url)
+
+
+def test_registry_selects_ytdlp_for_twitter_when_enabled(monkeypatch) -> None:
+    monkeypatch.setattr(settings, 'ytdlp_enabled', True)
+    monkeypatch.setattr(settings, 'ytdlp_twitter_enabled', True)
+    monkeypatch.setattr(
+        ytdlp_module.socket,
+        'getaddrinfo',
+        lambda _host, port, **_kwargs: [(2, 1, 6, '', ('93.184.216.34', port))],
+    )
+
+    provider_instance = default_provider_registry.get_provider(TWITTER_URL_STANDARD)
+    assert isinstance(provider_instance, YtDlpProvider)
+
+
+def test_twitter_disabled_still_handled_as_generic_url(monkeypatch) -> None:
+    monkeypatch.setattr(settings, 'ytdlp_enabled', True)
+    monkeypatch.setattr(settings, 'ytdlp_twitter_enabled', False)
+    monkeypatch.setattr(
+        ytdlp_module.socket,
+        'getaddrinfo',
+        lambda _host, port, **_kwargs: [(2, 1, 6, '', ('93.184.216.34', port))],
+    )
+    ytdlp = YtDlpProvider()
+
+    assert ytdlp.can_handle(TWITTER_URL_STANDARD)
+    assert ytdlp.platform_for(TWITTER_URL_STANDARD) == Platform.UNKNOWN
+    assert isinstance(default_provider_registry.get_provider(TWITTER_URL_STANDARD), YtDlpProvider)

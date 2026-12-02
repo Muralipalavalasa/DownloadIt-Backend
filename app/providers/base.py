@@ -24,6 +24,7 @@ class MediaFormat:
     filesize: int | None = None
     video_codec: str | None = None
     audio_codec: str | None = None
+    requires_merge: bool = False
     provider_data: object | None = field(default=None, repr=False, compare=False)
 
 

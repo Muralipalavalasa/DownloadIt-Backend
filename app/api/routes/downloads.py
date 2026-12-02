@@ -6,6 +6,7 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.api.dependencies import get_current_user
+from app.core.config import settings
 from app.core.database import get_db
 from app.models.download import Download
 from app.models.user import User
@@ -17,7 +18,7 @@ from app.schemas.downloads import (
     DownloadHistoryItem,
     DownloadStatusResponse,
 )
-from app.providers.errors import ProviderError, to_http_exception
+from app.providers.errors import DownloadSizeExceeded, ProviderError, to_http_exception
 from app.services.download_service import (
     create_download_job,
     expire_download_if_needed,
@@ -117,14 +118,21 @@ def download_file(
         raise HTTPException(status_code=404, detail='Download file not found.') from exc
     if not path.is_file():
         raise HTTPException(status_code=404, detail='Download file not found.')
+    if path.stat().st_size > settings.download_max_bytes:
+        raise to_http_exception(DownloadSizeExceeded(settings.download_max_bytes))
     media_types = {'mp4': 'video/mp4', 'm4a': 'audio/mp4'}
     extension = 'm4a' if download.format == 'm4a' else 'mp4'
     if path.suffix.lower() != f'.{extension}':
         raise HTTPException(status_code=404, detail='Download file not found.')
+    # FileResponse streams the file from disk in fixed-size chunks (never loading it
+    # into memory), sets Content-Length, honours Range requests for resumed
+    # transfers, and stops reading when the client disconnects. The file is kept
+    # until it expires so an interrupted transfer can simply be retried.
     return FileResponse(
         path,
         media_type=media_types[extension],
         filename=f'DownloadIt-{download.id}.{extension}',
+        headers={'Cache-Control': 'private, no-store', 'X-Content-Type-Options': 'nosniff'},
     )
 
 

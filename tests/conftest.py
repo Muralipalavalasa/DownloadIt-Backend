@@ -46,12 +46,17 @@ def client(test_session_factory):
 @pytest.fixture(autouse=True)
 def disable_real_download_workers(monkeypatch):
     from app.api.routes import downloads as downloads_route
+    from app.core.config import settings
 
     monkeypatch.setattr(
         downloads_route.download_job_queue,
         'enqueue',
         lambda _background_tasks, _download_id: None,
     )
+    # TestClient runs the app lifespan: never touch the real database/storage on
+    # startup, and keep the shared job executor usable across tests.
+    monkeypatch.setattr(settings, 'download_recover_jobs_on_startup', False)
+    monkeypatch.setattr(downloads_route.download_job_queue, 'shutdown', lambda: None)
 
 
 @pytest.fixture(autouse=True)

@@ -1,2 +1,4 @@
 -r requirements.txt
-yt-dlp==2026.8.19
+yt-dlp==2026.10.26
+# JavaScript challenge solver scripts required for YouTube (run by the Deno runtime).
+yt-dlp-ejs==0.8.0

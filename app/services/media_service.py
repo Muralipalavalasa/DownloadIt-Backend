@@ -1,4 +1,5 @@
 from app.providers.registry import ProviderRegistry, default_provider_registry
+from app.core.config import settings
 
 
 def analyze_url(url: str, registry: ProviderRegistry | None = None) -> dict:
@@ -10,6 +11,7 @@ def analyze_url(url: str, registry: ProviderRegistry | None = None) -> dict:
         'platform': metadata.platform or provider.platform_for(url).value,
         'extractor': metadata.extractor,
         'requires_authorization': metadata.requires_authorization or provider.requires_authorization,
+        'max_download_size_bytes': settings.download_max_bytes,
         'title': metadata.title,
         'duration': metadata.duration,
         'thumbnail': metadata.thumbnail,

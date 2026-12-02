@@ -16,7 +16,11 @@ def cleanup_temporary_storage(
 ) -> int:
     active_storage = storage or LocalTemporaryStorage()
     current_time = now or datetime.now(timezone.utc)
-    jobs = list(db.scalars(select(Download)).all())
+    # List directories before loading jobs: a job row is committed before its
+    # directory is created, so every listed directory's job is in the query below.
+    # The reverse order could treat a just-started job as an orphan and delete it.
+    entries = list(active_storage.root.iterdir())
+    jobs = list(db.scalars(select(Download).execution_options(populate_existing=True)).all())
     jobs_by_id = {job.id: job for job in jobs}
     removed_items = 0
 
@@ -24,7 +28,9 @@ def cleanup_temporary_storage(
         if expire_download_if_needed(db, job, active_storage, current_time):
             removed_items += 1
 
-    for entry in active_storage.root.iterdir():
+    for entry in entries:
+        if not entry.exists() and not entry.is_symlink():
+            continue
         if entry.name == '.gitkeep':
             continue
         if entry.is_symlink() or not entry.is_dir():

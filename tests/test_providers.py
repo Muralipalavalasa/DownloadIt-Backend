@@ -6,10 +6,12 @@ import pytest
 import socket
 
 from app.core import network_security
+from app.core.config import DEFAULT_DOWNLOAD_MAX_BYTES, settings
 from app.providers.base import MediaFormat, MediaMetadata, Platform
 from app.providers.direct_file import DirectFileProvider
 from app.providers.direct_file import DirectFileProvider
 from app.providers.errors import (
+    DownloadSizeExceeded,
     InvalidMediaUrl,
     MediaNotDownloadable,
     ProviderUnavailable,
@@ -22,9 +24,18 @@ SAMPLE_URL = 'https://samplelib.com/mp4/sample-5s.mp4'
 
 
 class FakeResponse:
-    def __init__(self, status_code: int = 200, headers: dict[str, str] | None = None) -> None:
+    def __init__(
+        self,
+        status_code: int = 200,
+        headers: dict[str, str] | None = None,
+        payload_size: int = 4,
+    ) -> None:
         self.status_code = status_code
-        self.headers = headers or {'content-type': 'video/mp4', 'content-length': '4'}
+        self.headers = headers or {
+            'content-type': 'video/mp4',
+            'content-length': str(payload_size),
+        }
+        self.payload_size = payload_size
 
     def __enter__(self):
         return self
@@ -33,7 +44,15 @@ class FakeResponse:
         return None
 
     def iter_bytes(self, _chunk_size: int):
-        yield b'mp4!'
+        if self.payload_size == 4:
+            yield b'mp4!'
+            return
+        remaining = self.payload_size
+        chunk_size = 256 * 1024
+        while remaining:
+            size = min(chunk_size, remaining)
+            yield b'x' * size
+            remaining -= size
 
 
 class FakeClient:
@@ -151,6 +170,50 @@ def test_direct_provider_downloads_to_caller_generated_path(tmp_path) -> None:
     destination = tmp_path / str(uuid4()) / f'{uuid4().hex}.mp4'
     provider.download(SAMPLE_URL, destination)
     assert destination.read_bytes() == b'mp4!'
+
+
+def test_direct_provider_accepts_a_streamed_file_above_50_mib(tmp_path, monkeypatch) -> None:
+    size = 50 * 1024 * 1024 + 1
+    response = FakeResponse(payload_size=size)
+    provider = DirectFileProvider(http_client_factory=lambda **_kwargs: FakeClient(response))
+    destination = tmp_path / str(uuid4()) / f'{uuid4().hex}.mp4'
+    progress: list[tuple[int, int | None]] = []
+
+    provider.download(
+        SAMPLE_URL,
+        destination,
+        progress_callback=lambda downloaded, total: progress.append((downloaded, total)),
+    )
+
+    assert destination.stat().st_size == size
+    assert progress[-1] == (size, size)
+    assert settings.download_max_bytes >= size
+
+
+@pytest.mark.parametrize(
+    'size',
+    [50 * 1024 * 1024 - 1, DEFAULT_DOWNLOAD_MAX_BYTES - 1, DEFAULT_DOWNLOAD_MAX_BYTES],
+)
+def test_direct_provider_size_validation_accepts_files_through_one_gib(size: int) -> None:
+    assert DirectFileProvider._validate_content_length(str(size)) == size
+
+
+def test_direct_provider_rejects_size_above_configured_limit(monkeypatch) -> None:
+    monkeypatch.setattr(settings, 'download_max_bytes', DEFAULT_DOWNLOAD_MAX_BYTES)
+
+    with pytest.raises(DownloadSizeExceeded, match='1 GB'):
+        DirectFileProvider._validate_content_length(str(DEFAULT_DOWNLOAD_MAX_BYTES + 1))
+
+
+def test_direct_provider_rejects_advertised_oversized_file_before_download() -> None:
+    response = FakeResponse(headers={
+        'content-type': 'video/mp4',
+        'content-length': str(DEFAULT_DOWNLOAD_MAX_BYTES + 1),
+    })
+    provider = DirectFileProvider(http_client_factory=lambda **_kwargs: FakeClient(response))
+
+    with pytest.raises(DownloadSizeExceeded, match='1 GB'):
+        provider.analyze(SAMPLE_URL)
 
 
 def test_direct_provider_rejects_redirects() -> None:

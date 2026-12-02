@@ -38,6 +38,7 @@ class MediaAnalyzeResponse(BaseModel):
     platform: str = Field(..., description='Detected platform name')
     extractor: str | None = None
     requires_authorization: bool = False
+    max_download_size_bytes: int = Field(..., gt=0)
     extractor: str | None = None
     requires_authorization: bool = False
     title: str | None = Field(default=None, description='Provider-reported title, if available')

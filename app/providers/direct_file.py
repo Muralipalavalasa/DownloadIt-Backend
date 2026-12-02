@@ -1,4 +1,5 @@
 import os
+import errno
 from pathlib import Path
 from urllib.parse import unquote, urlsplit
 from typing import Callable
@@ -9,6 +10,10 @@ from app.core.config import settings
 from app.core.network_security import public_network_dns_guard
 from app.providers.base import MediaFormat, MediaMetadata, Platform, ProgressCallback
 from app.providers.errors import (
+    DownloadInterrupted,
+    DownloadSizeExceeded,
+    DownloadTimeout,
+    InsufficientStorage,
     InvalidMediaUrl,
     MediaNotDownloadable,
     ProviderUnavailable,
@@ -106,7 +111,7 @@ class DirectFileProvider:
                 if extension is None:
                     raise MediaNotDownloadable('The source is not a supported MP4 file.')
                 content_length = response.headers.get('content-length')
-                self._validate_content_length(content_length)
+                size = self._validate_content_length(content_length)
         except (ProviderUnavailable, MediaNotDownloadable):
             raise
         except httpx.HTTPError as exc:
@@ -116,7 +121,7 @@ class DirectFileProvider:
             title=title,
             duration=None,
             thumbnail=None,
-            available_formats=(MediaFormat(format='mp4', quality='source', filesize=int(content_length) if content_length else None),),
+            available_formats=(MediaFormat(format='mp4', quality='source', filesize=size),),
             content_type=content_type,
             extension=extension,
             webpage_url=url,
@@ -137,32 +142,54 @@ class DirectFileProvider:
         self.validate_download_options(selected_format.format, selected_format.quality)
         bytes_written = 0
         try:
-            with self._http_client_factory(timeout=60, follow_redirects=False) as client:
+            timeout = httpx.Timeout(
+                connect=15,
+                read=settings.download_read_timeout_seconds,
+                write=30,
+                pool=15,
+            )
+            with self._http_client_factory(timeout=timeout, follow_redirects=False) as client:
                 with public_network_dns_guard(), client.stream('GET', url) as response:
                     self._validate_response(response.status_code)
                     content_type = response.headers.get('content-type', '').split(';', 1)[0].lower()
                     if content_type not in self._content_extensions:
                         raise MediaNotDownloadable('The source returned an unsupported file type.')
                     content_length = response.headers.get('content-length')
-                    self._validate_content_length(content_length)
+                    expected_size = self._validate_content_length(content_length)
                     destination.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
                     with destination.open('xb') as output:
                         os.chmod(destination, 0o600)
-                        for chunk in response.iter_bytes(65536):
+                        for chunk in response.iter_bytes(256 * 1024):
                             bytes_written += len(chunk)
                             if bytes_written > settings.download_max_bytes:
-                                raise MediaNotDownloadable('The media file exceeds the configured size limit.')
+                                raise DownloadSizeExceeded(settings.download_max_bytes)
                             output.write(chunk)
                             if progress_callback is not None:
                                 progress_callback(bytes_written, int(content_length) if content_length else None)
             if bytes_written == 0:
                 raise MediaNotDownloadable('The source returned an empty file.')
+            if expected_size is not None and bytes_written != expected_size:
+                raise DownloadInterrupted('The media provider returned an incomplete file.')
+        except DownloadSizeExceeded:
+            destination.unlink(missing_ok=True)
+            raise
         except (ProviderUnavailable, MediaNotDownloadable):
             destination.unlink(missing_ok=True)
             raise
+        except httpx.TimeoutException as exc:
+            destination.unlink(missing_ok=True)
+            raise DownloadTimeout('The media provider timed out.') from exc
+        except (httpx.ReadError, httpx.RemoteProtocolError) as exc:
+            destination.unlink(missing_ok=True)
+            raise DownloadInterrupted('The media provider interrupted the download.') from exc
         except httpx.HTTPError as exc:
             destination.unlink(missing_ok=True)
             raise ProviderUnavailable('The media provider is temporarily unavailable.') from exc
+        except OSError as exc:
+            destination.unlink(missing_ok=True)
+            if exc.errno in {errno.ENOSPC, errno.EDQUOT}:
+                raise InsufficientStorage('Temporary storage is full.') from exc
+            raise
         except Exception:
             destination.unlink(missing_ok=True)
             raise
@@ -177,12 +204,15 @@ class DirectFileProvider:
             raise MediaNotDownloadable('The media source is not available for download.')
 
     @staticmethod
-    def _validate_content_length(content_length: str | None) -> None:
+    def _validate_content_length(content_length: str | None) -> int | None:
         if content_length is None:
-            return
+            return None
         try:
             length = int(content_length)
         except ValueError as exc:
             raise MediaNotDownloadable('The media source returned an invalid size.') from exc
-        if length < 0 or length > settings.download_max_bytes:
-            raise MediaNotDownloadable('The media file exceeds the configured size limit.')
+        if length < 0:
+            raise MediaNotDownloadable('The media source returned an invalid size.')
+        if length > settings.download_max_bytes:
+            raise DownloadSizeExceeded(settings.download_max_bytes)
+        return length

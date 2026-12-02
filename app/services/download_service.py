@@ -2,17 +2,19 @@ from datetime import datetime, timedelta, timezone
 from uuid import UUID
 
 from fastapi import HTTPException
-from sqlalchemy import select
+from sqlalchemy import func, select, update
 from sqlalchemy.orm import Session
 
 from app.core.config import settings
 from app.models.download import Download
 from app.models.user import User
-from app.providers.errors import AuthorizationRequired
+from app.providers.errors import GENERIC_JOB_ERROR, AuthorizationRequired, TooManyActiveDownloads
 from app.providers.registry import ProviderRegistry, default_provider_registry
 from app.services.storage_service import LocalTemporaryStorage, StoragePathError
 
-GENERIC_DOWNLOAD_ERROR = "We couldn't prepare this download. Please try again."
+GENERIC_DOWNLOAD_ERROR = GENERIC_JOB_ERROR
+ACTIVE_STATUSES = ('pending', 'processing')
+INTERRUPTED_DOWNLOAD_ERROR = 'The download was interrupted because the server restarted. Please try again.'
 
 
 def create_download_job(
@@ -29,6 +31,21 @@ def create_download_job(
     provider.validate_download_options(output_format, quality)
     if provider.requires_authorization and not authorized_to_download:
         raise AuthorizationRequired()
+
+    # Lock the user's row so concurrent requests cannot both pass the limit check
+    # (FOR UPDATE is a no-op on SQLite, which the tests use).
+    db.execute(select(User.id).where(User.id == user.id).with_for_update())
+    active_jobs = db.scalar(
+        select(func.count())
+        .select_from(Download)
+        .where(Download.user_id == user.id, Download.status.in_(ACTIVE_STATUSES))
+    )
+    if active_jobs >= settings.download_max_active_jobs_per_user:
+        db.rollback()
+        raise TooManyActiveDownloads(
+            f'You already have {active_jobs} downloads in progress. '
+            'Wait for one to finish before starting another.'
+        )
 
     download = Download(
         user_id=user.id,
@@ -128,3 +145,17 @@ def expire_download_if_needed(
     download.file_path = None
     db.commit()
     return True
+
+def fail_interrupted_jobs(db: Session) -> int:
+    """Fail jobs left pending/processing by a previous server process.
+
+    Jobs run in-process, so after a restart nothing will ever resume them; without
+    this they would poll as 'processing' forever. Requires a single API process.
+    """
+    result = db.execute(
+        update(Download)
+        .where(Download.status.in_(ACTIVE_STATUSES))
+        .values(status='failed', error_message=INTERRUPTED_DOWNLOAD_ERROR, file_path=None)
+    )
+    db.commit()
+    return result.rowcount or 0
